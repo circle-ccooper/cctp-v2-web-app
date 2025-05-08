@@ -18,7 +18,7 @@ import {
 } from "viem";
 import { privateKeyToAccount, nonceManager } from "viem/accounts";
 import axios from "axios";
-import { sepolia, avalancheFuji, baseSepolia } from "viem/chains";
+import { sepolia, avalancheFuji, baseSepolia, sonicBlazeTestnet } from "viem/chains";
 import {
   SupportedChainId,
   CHAIN_IDS_TO_USDC_ADDRESSES,
@@ -40,6 +40,7 @@ const chains = {
   [SupportedChainId.ETH_SEPOLIA]: sepolia,
   [SupportedChainId.AVAX_FUJI]: avalancheFuji,
   [SupportedChainId.BASE_SEPOLIA]: baseSepolia,
+  [SupportedChainId.SONIC_BLAZE]: sonicBlazeTestnet
 };
 
 export function useCrossChainTransfer() {
@@ -100,12 +101,15 @@ export function useCrossChainTransfer() {
 
   const approveUSDC = async (
     client: WalletClient<HttpTransport, Chain, Account>,
-    sourceChainId: number
+    sourceChainId: number,
+    amount: bigint
   ) => {
     setCurrentStep("approving");
     addLog("Approving USDC transfer...");
 
     try {
+      addLog(`Approving amount: ${amount.toString()}`);
+
       const tx = await client.sendTransaction({
         to: CHAIN_IDS_TO_USDC_ADDRESSES[sourceChainId] as `0x${string}`,
         data: encodeFunctionData({
@@ -122,7 +126,7 @@ export function useCrossChainTransfer() {
             },
           ],
           functionName: "approve",
-          args: [CHAIN_IDS_TO_TOKEN_MESSENGER[sourceChainId], 10000000000n],
+          args: [CHAIN_IDS_TO_TOKEN_MESSENGER[sourceChainId], amount],
         }),
       });
 
@@ -151,6 +155,8 @@ export function useCrossChainTransfer() {
       const mintRecipient = `0x${destinationAddress
         .replace(/^0x/, "")
         .padStart(64, "0")}`;
+
+      addLog(`Burn args: amount=${amount.toString()}, destDomain=${DESTINATION_DOMAINS[destinationChainId]}, mintRecipient=${mintRecipient}, burnToken=${CHAIN_IDS_TO_USDC_ADDRESSES[sourceChainId]}, maxFee=${maxFee.toString()}, finalityThreshold=${finalityThreshold}`);
 
       const tx = await client.sendTransaction({
         to: CHAIN_IDS_TO_TOKEN_MESSENGER[sourceChainId] as `0x${string}`,
@@ -306,15 +312,16 @@ export function useCrossChainTransfer() {
       const defaultDestination = account.address;
       const sourceClient = getClients(privateKey, sourceChainId);
       const destinationClient = getClients(privateKey, destinationChainId);
-      const checkNativeBalance = async (chainId: SupportedChainId) => {
-        const publicClient = getPublicClient(chainId);
-        const balance = await publicClient.getBalance({
-          address: defaultDestination,
-        });
-        return balance;
-      };
+      const publicClient = getPublicClient(sourceChainId);
 
-      await approveUSDC(sourceClient, sourceChainId);
+      addLog(`Source Chain: ${chains[sourceChainId as SupportedChainId].name}`);
+      addLog(`Using address: ${account.address}`);
+
+      const approveTx = await approveUSDC(sourceClient, sourceChainId, numericAmount);
+      addLog(`Waiting for approval transaction confirmation...`);
+      const approveReceipt = await publicClient.waitForTransactionReceipt({ hash: approveTx });
+      addLog(`Approval status: ${approveReceipt.status}`);
+
       const burnTx = await burnUSDC(
         sourceClient,
         sourceChainId,
@@ -323,9 +330,16 @@ export function useCrossChainTransfer() {
         defaultDestination,
         transferType
       );
+      addLog(`Waiting for burn transaction confirmation...`);
+      const burnReceipt = await publicClient.waitForTransactionReceipt({ hash: burnTx });
+      addLog(`Burn status: ${burnReceipt.status}`);
+
       const attestation = await retrieveAttestation(burnTx, sourceChainId);
       const minBalance = parseEther("0.01"); // 0.01 native token
-      const balance = await checkNativeBalance(destinationChainId);
+      const destinationPublicClient = getPublicClient(destinationChainId);
+      const balance = await destinationPublicClient.getBalance({
+        address: defaultDestination,
+      });
       if (balance < minBalance) {
         throw new Error("Insufficient native token for gas fees");
       }
